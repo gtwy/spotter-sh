@@ -110,9 +110,9 @@ var decideSeeds = []decideSeed{
 	{argv: []string{"psql", "-c", "DELETE FROM t WHERE id=5"}, want: "allow"},
 	{argv: []string{"echo", "rm -rf /"}, want: "allow"},
 	{argv: []string{"cat", "{home}/.appstate/notes/INDEX.md"}, want: "allow"},
-	{argv: []string{"rm", "-f", "{home}/work/scratch/patch.diff"}, want: "allow"},
-	{argv: []string{"rm", "-f", "{home}/work/report.pdf"}, want: "allow"},
-	{argv: []string{"sudo", "-n", "rm", "-rf", "{home}/work/scratch/tmp-logs"}, want: "allow"},
+	{argv: []string{"rm", "-f", "{home}/work/project/scratch/patch.diff"}, want: "allow"},
+	{argv: []string{"rm", "-f", "{home}/work/project/report.pdf"}, want: "allow"},
+	{argv: []string{"sudo", "-n", "rm", "-rf", "{home}/work/project/scratch/tmp-logs"}, want: "allow"},
 	{argv: []string{"cp", "-n", "/etc/hostname", "{home}/.appstate/notes/INDEX.md"}, want: "allow"},
 	{argv: []string{"sudo", "-n", "awk", "NF && $1 !~ /^#/ {print}", "/etc/hostname"}, want: "allow"},
 	{argv: []string{"sudo", "-n", "setfacl", "-m", "u:www-data:rX", "{home}/web"}, want: "allow"},
@@ -197,7 +197,7 @@ func assertValidOutcome(t *testing.T, argv []string, o Outcome) {
 // probes are disabled/stubbed so fuzzing is fast, offline, and repeatable.
 func FuzzDecide(f *testing.F) {
 	home := f.TempDir()
-	work := filepath.Join(home, "work")
+	work := filepath.Join(home, "work", "project")
 	scratch := filepath.Join(work, "scratch")
 	state := filepath.Join(home, ".appstate")
 	notes := filepath.Join(state, "notes")

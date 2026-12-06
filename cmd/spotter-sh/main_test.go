@@ -27,6 +27,28 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if childBin := os.Getenv("SPOTTER_SH_TEST_CHILD_BIN"); childBin != "" {
+		cmd := exec.Command(childBin, os.Args[1:]...)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		// Keep this process alive as the sealed host ancestor while the child runs.
+		env := make([]string, 0, len(os.Environ()))
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "SPOTTER_SH_TEST_CHILD_BIN=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd.Env = env
+		if err := cmd.Run(); err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				os.Exit(ee.ExitCode())
+			}
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if os.Getenv("SPOTTER_SH_TEST_DISPATCH") == "1" {
 		main()
 		os.Exit(0)
@@ -564,6 +586,43 @@ func TestCmdReport(t *testing.T) {
 	if code != 1 || stderr == "" {
 		t.Fatalf("cmdReport export to dir -> code=%d stderr=%q", code, stderr)
 	}
+
+	// Default silent-log fallback when config.Load fails (malformed .spotter-sh.toml leaves path empty).
+	t.Run("fallback path requires non-empty HOME when config fails", func(t *testing.T) {
+		brokenCwd := chdirTemp(t)
+		if err := os.WriteFile(filepath.Join(brokenCwd, ".spotter-sh.toml"), []byte("[broken\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// With HOME set, cmdReport(nil) falls back to $HOME/.local/state/spotter-sh/silent.jsonl.
+		fbHome := t.TempDir()
+		t.Setenv("HOME", fbHome)
+		homeLog := filepath.Join(fbHome, ".local", "state", "spotter-sh", "silent.jsonl")
+		if err := os.MkdirAll(filepath.Dir(homeLog), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(homeLog, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, _ := captureOutput(t, func() int { return cmdReport(nil) })
+		if code != 0 || !strings.Contains(stdout, "records 4\n") {
+			t.Fatalf("cmdReport(nil) with fallback HOME -> code=%d stdout=%q", code, stdout)
+		}
+
+		// With HOME empty, cmdReport(nil) must NOT fall back to a relative .local/state/... path in cwd.
+		decoyLog := filepath.Join(brokenCwd, ".local", "state", "spotter-sh", "silent.jsonl")
+		if err := os.MkdirAll(filepath.Dir(decoyLog), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(decoyLog, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("HOME", "")
+		code, stdout, _ = captureOutput(t, func() int { return cmdReport(nil) })
+		if code != 0 || !strings.Contains(stdout, "records 0\n") {
+			t.Fatalf("cmdReport(nil) with empty HOME -> code=%d stdout=%q, want records 0", code, stdout)
+		}
+	})
 }
 
 func TestCmdLog(t *testing.T) {
@@ -818,6 +877,29 @@ func TestCLIDispatch(t *testing.T) {
 	if code != 0 || !strings.Contains(out, "ok  key") {
 		t.Fatalf("cli doctor -> code=%d out=%q err=%q", code, out, errOut)
 	}
+
+	// Sealed host ancestor in enforce mode must be reported verbatim as "ok  mode  enforce" (not overwritten with silent).
+	if !rollout.Scan().Found || rollout.HostMode() == "enforce" {
+		cmd := exec.Command(selfExe, "doctor")
+		cmd.Dir = work
+		cmd.Env = []string{
+			"SPOTTER_SH_TEST_CHILD_BIN=" + bin,
+			"SPOTTER_SH_TEST_DISPATCH=1",
+			"SPOTTER_SH_HOST=1",
+			"SPOTTER_SH_MODE=enforce",
+			"HOME=" + home,
+			"PATH=" + shimDir + string(os.PathListSeparator) + fakeBin,
+			"SPOTTER_SH_SILENT_LOG=" + silentLog,
+		}
+		outBytes, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("sealed-host doctor failed: %v\n%s", err, string(outBytes))
+		}
+		if !strings.Contains(string(outBytes), "ok  mode  enforce\n") {
+			t.Fatalf("sealed-host doctor output missing 'ok  mode  enforce':\n%s", string(outBytes))
+		}
+	}
+
 	code, _, _ = run("", "", "uninstall", "--user")
 	if code != 0 {
 		t.Fatalf("cli uninstall --user exit = %d, want 0", code)
