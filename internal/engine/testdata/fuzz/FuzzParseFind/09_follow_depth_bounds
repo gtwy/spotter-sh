@@ -1,0 +1,2 @@
+go test fuzz v1
+string("-L\x00.\x00-maxdepth\x001\x00-mindepth\x001\x00-name\x00*.pyc\x00-delete")

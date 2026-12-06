@@ -28,11 +28,11 @@ func (in Input) decideGit(argv []string) Outcome {
 		}
 	case "checkout":
 		if hasCheckoutDiscard(rest) {
-			return in.gitDirty("git checkout --", "discards local changes", "stash the files you want to keep")
+			return in.gitDirtyPaths("git checkout --", "discards local changes", "stash the files you want to keep", checkoutPaths(rest))
 		}
 	case "restore":
 		if len(operandWords(rest)) > 0 || hasWord(rest, ".") {
-			return in.gitDirty("git restore", "discards local changes", "stash first")
+			return in.gitDirtyPaths("git restore", "discards local changes", "stash first", restorePaths(rest))
 		}
 	case "clean":
 		if cleanDestructive(rest) {
@@ -89,7 +89,15 @@ func (in Input) gitPush(rest []string) Outcome {
 }
 
 func (in Input) gitDirty(op, consequence, safer string) Outcome {
-	out, err := in.gitStatus()
+	return in.gitDirtyPaths(op, consequence, safer, nil)
+}
+
+// gitDirtyPaths judges only the named pathspecs. git checkout -- a.js
+// discards local edits to a.js; edits elsewhere in the tree are not
+// touched, so they do not make the command a catch. No paths means the
+// whole tree.
+func (in Input) gitDirtyPaths(op, consequence, safer string, paths []string) Outcome {
+	out, err := in.gitStatus(paths)
 	if err != nil {
 		if isTimeout(err) {
 			return in.timeoutCatch(op, 0)
@@ -117,13 +125,65 @@ func (in Input) gitDirty(op, consequence, safer string) Outcome {
 	return o
 }
 
-func (in Input) gitStatus() (string, error) {
+func (in Input) gitStatus(paths []string) (string, error) {
+	if len(paths) > 0 && in.GitStatusPaths != nil {
+		return in.GitStatusPaths(in.Cwd, paths)
+	}
 	if in.GitStatus != nil {
 		return in.GitStatus(in.Cwd)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout(in.Config.ProbeTimeout))
 	defer cancel()
-	return runProbe(ctx, in.Cwd, "git", "status", "--porcelain")
+	args := []string{"status", "--porcelain"}
+	if len(paths) > 0 {
+		args = append(append(args, "--"), paths...)
+	}
+	return runProbe(ctx, in.Cwd, "git", args...)
+}
+
+// checkoutPaths is the pathspec of git checkout [<tree>] -- <paths>, or
+// the whole tree for git checkout . with no separator.
+func checkoutPaths(rest []string) []string {
+	for i, w := range rest {
+		if w == "--" {
+			return cleanPathspec(rest[i+1:])
+		}
+	}
+	return nil
+}
+
+// restorePaths is the pathspec of git restore. --source/-s take a value.
+func restorePaths(rest []string) []string {
+	for i, w := range rest {
+		if w == "--" {
+			return cleanPathspec(rest[i+1:])
+		}
+	}
+	var out []string
+	for i := 0; i < len(rest); i++ {
+		w := rest[i]
+		if w == "-s" || w == "--source" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(w, "-") {
+			continue
+		}
+		out = append(out, w)
+	}
+	return cleanPathspec(out)
+}
+
+// cleanPathspec drops empty words. A pathspec of . or one that names
+// magic (:/, :(glob)) is passed as is; git resolves it.
+func cleanPathspec(ws []string) []string {
+	var out []string
+	for _, w := range ws {
+		if strings.TrimSpace(w) != "" {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func (in Input) stashCount() int {

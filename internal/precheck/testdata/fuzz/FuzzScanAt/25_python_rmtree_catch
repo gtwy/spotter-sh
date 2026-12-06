@@ -1,0 +1,2 @@
+go test fuzz v1
+string("python3 - << 'PY'\nimport shutil\nshutil.rmtree('/var/www/site')\nPY")

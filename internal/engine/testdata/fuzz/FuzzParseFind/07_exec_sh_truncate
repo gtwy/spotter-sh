@@ -1,0 +1,2 @@
+go test fuzz v1
+string(".\x00-exec\x00sh\x00-c\x00cat /dev/null > \"$1\"\x00_\x00{}\x00;")

@@ -1,0 +1,3 @@
+go test fuzz v1
+string("rm\x00-rf\x00{home}/ws/big/d1\x00{home}/ws/big/d2\x00{home}/ws/big/d3")
+string("")

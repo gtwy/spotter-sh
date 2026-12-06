@@ -167,12 +167,26 @@ func scanAt(command, cwd, home string, depth int) Result {
 			skip = false
 		}
 	}
+	// The unquoted-variable catch is the weakest rule: it reads one raw word
+	// and an admin may approve it. It answers last, so a hard block found
+	// by any other rule (in this command or a later one) always wins.
+	var soft Result
+	haveSoft := false
 	for _, c := range commandWords(text) {
 		if r, ok := match(c.words); ok {
 			return r
 		}
+		if !haveSoft {
+			soft, haveSoft = matchUnquoted(c.words, c.raws)
+		}
 	}
 	if r, ok := judgeLaunchers(text, cwd, home, depth); ok {
+		return r
+	}
+	if r, ok := judgeRemote(command, depth); ok {
+		return r
+	}
+	if r, ok := judgeExtraCatalog(text); ok {
 		return r
 	}
 	if r, ok := writtenThenRun(command, cwd, home, depth); ok {
@@ -180,6 +194,12 @@ func scanAt(command, cwd, home string, depth int) Result {
 	}
 	if r, ok := stateOverride(command); ok {
 		return r
+	}
+	if r, ok := assignedDelete(text); ok {
+		return r
+	}
+	if haveSoft {
+		return soft
 	}
 	return Result{Action: "allow", Exit: 0}
 }
@@ -1008,6 +1028,11 @@ func match(words []string) (Result, bool) {
 		if r, ok := interpreterPayload(code); ok {
 			return r, true
 		}
+		if codeInterpreter(name) {
+			if r, ok := interpreterDelete(code); ok {
+				return r, true
+			}
+		}
 	}
 	if name == "python" || name == "python3" || name == "python2" {
 		if s, ok := flagArg(rest, "-c"); ok {
@@ -1457,7 +1482,7 @@ func aimsAtDisk(rest []string) bool {
 }
 
 // readRedirectOperand reads one redirect word, including mixed quotes
-// such as ~/".bashrc" and "$HOME/.bashrc".
+// such as ~/".bashrc" and "$HOME"/.bashrc.
 func readRedirectOperand(s string, i int) (string, int) {
 	if i >= len(s) {
 		return "", i

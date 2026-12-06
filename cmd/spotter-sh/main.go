@@ -7,6 +7,7 @@ package main
 import (
 	"fmt"
 	"github.com/gtwy/spotter-sh/internal/envx"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -34,9 +35,10 @@ func main() {
 	if real, ok := engine.TakeDrop(os.Args); ok {
 		os.Exit(shim.DropExec(real, os.Args))
 	}
-	// The detached judge re-execs this binary by its real name.
-	// A shim named rm must not take this path: rm __silent is a filename.
-	if len(os.Args) == 2 && os.Args[1] == "__silent" && spotterName(os.Args[0]) {
+	// The detached judge is this binary started with argv[0] "spotter-sh",
+	// whatever the file is called. A shim named rm must not take this
+	// path: rm __silent is a filename.
+	if shim.IsJudgeCall(os.Args) {
 		os.Exit(shim.SilentWorker())
 	}
 	if len(os.Args) == 2 && os.Args[1] == "__seal" && spotterName(os.Args[0]) {
@@ -61,6 +63,8 @@ func main() {
 		os.Exit(cmdPrecheck(args))
 	case "check":
 		os.Exit(cmdCheck(args))
+	case "note-tool":
+		os.Exit(cmdNoteTool(args, os.Stdin))
 	case "explain":
 		os.Exit(cmdExplain(args))
 	case "test":
@@ -133,6 +137,43 @@ func cmdPrecheck(args []string) int {
 		fmt.Fprintln(os.Stderr, r.Message)
 	}
 	return r.Exit
+}
+
+// cmdNoteTool logs the would-be verdict for command text a tool sends to
+// another computer (such as AWS SSM or another remote-exec tool). The text is read from stdin.
+// It always exits 0 and prints nothing: the tool call never depends on it.
+//
+//	spotter-sh note-tool --kind aws-ssm --target i-0abc --shell sh|powershell|cmd
+//	                     [--surface S] [--session ID] [--sender S] [--trust T] < text
+func cmdNoteTool(args []string, stdin io.Reader) int {
+	n := hook.ToolNote{Shell: "sh"}
+	for i := 0; i+1 < len(args); i += 2 {
+		v := args[i+1]
+		switch args[i] {
+		case "--kind":
+			n.Kind = v
+		case "--target":
+			n.Target = v
+		case "--shell":
+			n.Shell = v
+		case "--surface":
+			n.Surface = v
+		case "--session":
+			n.SessionID = v
+		case "--sender":
+			n.Sender = v
+		case "--trust":
+			n.Trust = v
+		}
+	}
+	buf, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
+	if err != nil || strings.TrimSpace(string(buf)) == "" {
+		return 0
+	}
+	n.Text = string(buf)
+	n.Cwd, _ = os.Getwd()
+	_ = hook.WriteTool(n)
+	return 0
 }
 
 func writeSilentPrecheck(cmd string, r precheck.Result) error {
@@ -229,7 +270,6 @@ func cmdInstall(args []string) int {
 			refresh = true
 		}
 	}
-	_ = refresh
 	home, _ := os.UserHomeDir()
 	shimDir := filepath.Join(home, ".local", "lib", "spotter-sh", "shims")
 	state := filepath.Join(home, ".local", "state", "spotter-sh")
@@ -251,18 +291,13 @@ func cmdInstall(args []string) int {
 		return 1
 	}
 	exe, _ = filepath.EvalSymlinks(exe)
-	linked := 0
-	for _, name := range catalog() {
-		if _, err := lookPathSkip(name, shimDir); err != nil {
-			continue
-		}
-		dest := filepath.Join(shimDir, name)
-		_ = os.Remove(dest)
-		if err := os.Symlink(exe, dest); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			return 1
-		}
-		linked++
+	linked, pruned, err := linkShims(shimDir, exe, refresh)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if refresh {
+		fmt.Printf("refresh: %d shims linked, %d stale shims removed\n", linked, pruned)
 	}
 	if err := codes.EnsureKey(state); err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -426,6 +461,11 @@ func cmdDoctor() int {
 	if shimDir != "" {
 		first := firstOnPath("rm")
 		check(strings.HasPrefix(first, shimDir+string(os.PathSeparator)), "rm-shim", first)
+		if miss := missingShims(shimDir); len(miss) > 0 {
+			check(false, "shim-set", "installed but not shimmed: "+strings.Join(miss, " ")+"; run spotter-sh install --refresh")
+		} else {
+			check(true, "shim-set", "every installed catalog command has a shim")
+		}
 	}
 	if hookPath := envx.Get("HOOK"); hookPath != "" {
 		_, err := os.Stat(hookPath)
@@ -597,6 +637,69 @@ func catalog() []string {
 		"docker", "kubectl", "helm", "terraform", "aws", "gcloud", "gsutil", "crontab", "systemctl", "iptables", "userdel",
 		"reboot", "shutdown", "halt", "poweroff",
 	}
+}
+
+// linkShims links every catalog command found on PATH (outside the shim
+// directory) to exe. With refresh it also removes a shim whose real
+// command is no longer installed, and any link in the directory that is
+// not a catalog name, so the set matches this host. Only symlinks that
+// point at a spotter-sh binary are removed.
+func linkShims(shimDir, exe string, refresh bool) (linked, pruned int, err error) {
+	want := map[string]bool{}
+	for _, name := range catalog() {
+		if _, err := lookPathSkip(name, shimDir); err != nil {
+			continue
+		}
+		want[name] = true
+		dest := filepath.Join(shimDir, name)
+		tmp := dest + ".spotter-new"
+		_ = os.Remove(tmp)
+		if err := os.Symlink(exe, tmp); err != nil {
+			return linked, pruned, err
+		}
+		// rename replaces the old link atomically, so a command running
+		// during the refresh never finds the name missing.
+		if err := os.Rename(tmp, dest); err != nil {
+			_ = os.Remove(tmp)
+			return linked, pruned, err
+		}
+		linked++
+	}
+	if !refresh {
+		return linked, pruned, nil
+	}
+	entries, err := os.ReadDir(shimDir)
+	if err != nil {
+		return linked, pruned, nil
+	}
+	for _, e := range entries {
+		if want[e.Name()] {
+			continue
+		}
+		p := filepath.Join(shimDir, e.Name())
+		target, err := os.Readlink(p)
+		if err != nil || !spotterName(target) {
+			continue
+		}
+		if os.Remove(p) == nil {
+			pruned++
+		}
+	}
+	return linked, pruned, nil
+}
+
+// missingShims lists catalog commands on PATH with no shim in shimDir.
+func missingShims(shimDir string) []string {
+	var out []string
+	for _, name := range catalog() {
+		if _, err := lookPathSkip(name, shimDir); err != nil {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(shimDir, name)); err != nil {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func lookPathSkip(name, skip string) (string, error) {

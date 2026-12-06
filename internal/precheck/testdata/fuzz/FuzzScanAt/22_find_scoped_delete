@@ -1,0 +1,2 @@
+go test fuzz v1
+string("find ~ -maxdepth 1 -name '*.log' -delete")

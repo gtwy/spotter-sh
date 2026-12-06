@@ -59,6 +59,14 @@ func WriteStamp(exe, dir string) error {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
 		exe = resolved
 	}
+	// Leave an already-correct stamp alone. A user-level refresh of a
+	// root-owned binary cannot rewrite a root-owned stamp, and must not
+	// fail when the recorded path is already right.
+	if existing, err := os.ReadFile(stampPath(exe)); err == nil {
+		if got, ok := safeStatePath(string(existing)); ok && got == dir {
+			return nil
+		}
+	}
 	return os.WriteFile(stampPath(exe), []byte(dir+"\n"), 0o644)
 }
 

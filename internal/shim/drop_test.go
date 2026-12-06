@@ -14,7 +14,15 @@ import (
 	"github.com/gtwy/spotter-sh/internal/codes"
 )
 
+// TestWrappedProgramCannotReadKey is a host test. It uses sudo to add a
+// system group, changes the owner and mode of files it built, and writes
+// /etc/spotter-sh/config.toml. None of that can be faked: the subject is
+// the real set-group-id drop. It skips unless SPOTTER_HOST_TESTS=1, so a
+// plain go test never touches the host and never calls sudo.
 func TestWrappedProgramCannotReadKey(t *testing.T) {
+	if os.Getenv("SPOTTER_HOST_TESTS") != "1" {
+		t.Skip("host test (sudo, system group, /etc/spotter-sh); set SPOTTER_HOST_TESTS=1 to run")
+	}
 	if _, err := exec.LookPath("sudo"); err != nil {
 		t.Skip("sudo")
 	}
@@ -78,10 +86,12 @@ func TestWrappedProgramCannotReadKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(filepath.Join(shimDir, "rm"), key)
+	silentLog := pinSilentLog(t, home)
 	cmd.Env = []string{
 		"HOME=" + home,
 		"PATH=" + shimDir + ":" + probeDir + ":/usr/bin:/bin",
 		"SPOTTER_SH_HOME=" + state,
+		"SPOTTER_SH_SILENT_LOG=" + silentLog,
 	}
 	out, err := cmd.CombinedOutput()
 	code := 0
@@ -120,10 +130,16 @@ func TestWrappedProgramCannotReadKey(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// A do-nothing rm sits first on PATH, so the delete below can never
+	// reach a real rm, whatever the hook decides.
+	if err := os.WriteFile(filepath.Join(fake, "rm"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	probeEnv := []string{
 		"HOME=" + home,
 		"PATH=" + fake + ":/usr/bin:/bin",
 		"SPOTTER_SH_HOME=" + state,
+		"SPOTTER_SH_SILENT_LOG=" + silentLog,
 		"PROBE_KEY=" + key,
 		"PROBE_OUT=" + result,
 	}

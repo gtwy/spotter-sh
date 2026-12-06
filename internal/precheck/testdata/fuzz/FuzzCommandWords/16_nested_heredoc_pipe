@@ -1,0 +1,2 @@
+go test fuzz v1
+string("git show a:x.sh | bash << 'EOF'\nrm -rf /var/www/site\nEOF")

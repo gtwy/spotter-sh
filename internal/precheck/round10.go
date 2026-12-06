@@ -71,7 +71,9 @@ func judgeFeedGroup(group []scannedCmd, bind map[string]string, depth int) (Resu
 	for i, c := range group {
 		if stageDecodes(c) {
 			for _, later := range group[i+1:] {
-				if consumesCode(later.words) {
+				// The decoded bytes are code only when the next stage runs
+				// its stdin. base64 -d | python3 -c '...' reads them as data.
+				if (consumesStdin(later.words) && ownCode(later) == "") || xargsRunsCode(later.words) {
 					return catchCase("encoded-exec", "decoded text fed to a shell or interpreter"), true
 				}
 			}
@@ -84,8 +86,9 @@ func judgeFeedGroup(group []scannedCmd, bind map[string]string, depth int) (Resu
 		if !consumesStdin(c.words) && !xargsRunsCode(c.words) {
 			continue
 		}
-		if i == 0 && consumesStdin(c.words) {
-			script := firstNonEmpty(c.stdinCode, c.hereBody, c.hereArg)
+		// A here-document or here-string on the consumer is its script,
+		// whatever an earlier pipe stage writes: cmd | python3 - <<'PY'.
+		if script := ownCode(c); consumesStdin(c.words) && (i == 0 || script != "") {
 			if script == "" {
 				continue
 			}
@@ -95,7 +98,7 @@ func judgeFeedGroup(group []scannedCmd, bind map[string]string, depth int) (Resu
 				}
 				script = s
 			}
-			return verdictScript(script, depth, true)
+			return verdictFor(c.words, script, depth, true)
 		}
 		payload, known, opaque := "", false, false
 		for _, prev := range group[:i] {
@@ -126,7 +129,7 @@ func judgeFeedGroup(group []scannedCmd, bind map[string]string, depth int) (Resu
 				}
 				payload = s
 			}
-			return verdictScript(payload, depth, true)
+			return verdictFor(c.words, payload, depth, true)
 		}
 		if opaque || i > 0 {
 			return catchCase("fed-shell", "a shell or interpreter would run a script that is not visible here"), true
@@ -149,15 +152,61 @@ func judgeOne(c scannedCmd, bind map[string]string, depth int) (Result, bool) {
 		if opaque {
 			return catchCase("fed-shell", "a shell would run a script that is not visible here"), true
 		}
-		return verdictScript(script, depth, true)
+		return verdictFor(c.words, script, depth, true)
 	}
 	if script, opaque, ok := xargsInline(c); ok {
 		if opaque {
 			return catchCase("fed-shell", "a shell would run a script supplied to xargs"), true
 		}
+		if name, _, _ := xargsUtility(c.words); codeInterpreter(name) && !placeholder(script) {
+			return verdictCode(script, depth)
+		}
 		return verdictScript(script, depth, true)
 	}
 	return Result{}, false
+}
+
+// ownCode is the script a consumer reads from its own here-document,
+// here-string, or redirected file, not from the pipe.
+func ownCode(c scannedCmd) string {
+	return firstNonEmpty(c.stdinCode, c.hereBody, c.hereArg)
+}
+
+// codeInterpreter is a language interpreter whose script is not shell.
+func codeInterpreter(name string) bool {
+	switch name {
+	case "python", "python2", "python3", "perl", "node", "nodejs", "ruby", "php":
+		return true
+	default:
+		return false
+	}
+}
+
+// verdictFor judges a script by the language of the command that runs it.
+// Python, perl, node, ruby and php source is not parsed as shell: a word
+// such as at, rm or eval inside it is a string or a name, not a command.
+func verdictFor(words []string, script string, depth int, elevate bool) (Result, bool) {
+	i := commandStart(words)
+	if i < len(words) && codeInterpreter(base(words[i])) {
+		return verdictCode(script, depth)
+	}
+	return verdictScript(script, depth, elevate)
+}
+
+// verdictCode judges interpreter source: fork bombs, decoded exec, shell
+// strings passed to system/popen/subprocess, and deletes of protected
+// paths (rmtree, os.remove, fs.rmSync).
+func verdictCode(code string, depth int) (Result, bool) {
+	if depth > 6 {
+		return catchCase("fed-shell", "nested generated shell"), true
+	}
+	if strings.TrimSpace(code) == "" {
+		return Result{}, false
+	}
+	if r, ok := interpreterPayload(code); ok {
+		return r, true
+	}
+	return interpreterDelete(code)
 }
 
 func verdictScript(script string, depth int, elevate bool) (Result, bool) {
@@ -866,6 +915,74 @@ func interpreterPayload(code string) (Result, bool) {
 		}
 	}
 	return Result{}, false
+}
+
+// interpreterDelete is a delete call in interpreter source whose first
+// argument is a literal protected path: shutil.rmtree('/var/www/site'),
+// os.remove('/etc/hosts'), fs.rmSync('/home/u/.ssh', {recursive: true}).
+// A computed path (a variable, a join) is not judged. Scratch space
+// (/tmp, cache, or node_modules) is ordinary.
+func interpreterDelete(code string) (Result, bool) {
+	recursive := []string{"rmtree", "rm_rf", "rm_r", "rmSync", "rmdirSync", "remove_all", "rmtreeSync", "removedirs"}
+	single := []string{"os.remove", "os.unlink", "os.rmdir", "unlinkSync", "fs.unlink", "fs.rm", "fs.rmdir", "File.delete", "FileUtils.rm"}
+	for _, arg := range callArgs(code, recursive...) {
+		if p, ok := literalPath(arg); ok && recursiveTreeTarget(p) {
+			return catchCase("interp-delete", "an interpreter would recursively delete "+p), true
+		}
+	}
+	for _, arg := range callArgs(code, single...) {
+		if p, ok := literalPath(arg); ok && protectedFileTarget(p) {
+			return catchCase("interp-delete", "an interpreter would delete "+p), true
+		}
+	}
+	return Result{}, false
+}
+
+// literalPath is a quoted absolute or ~ path argument.
+func literalPath(arg string) (string, bool) {
+	a := strings.TrimSpace(arg)
+	if len(a) >= 2 && (a[0] == '\'' || a[0] == '"' || a[0] == '`') && a[len(a)-1] == a[0] {
+		a = a[1 : len(a)-1]
+	}
+	if strings.ContainsAny(a, "'\"`{}$+,() ") {
+		return "", false
+	}
+	if strings.HasPrefix(a, "/") || strings.HasPrefix(a, "~/") {
+		return filepath.Clean(a), true
+	}
+	return "", false
+}
+
+func scratchPath(p string) bool {
+	for _, root := range []string{"/tmp/", "/var/tmp/", "/dev/shm/"} {
+		if strings.HasPrefix(p+"/", root) {
+			return true
+		}
+	}
+	return strings.Contains(p, "/.cache/") || strings.HasPrefix(p, "~/tmp/") || strings.Contains(p, "/node_modules/")
+}
+
+// recursiveTreeTarget is a tree whose recursive delete is worth a pause:
+// anything outside scratch space.
+func recursiveTreeTarget(p string) bool {
+	return !scratchPath(p)
+}
+
+// protectedFileTarget is a single file whose delete is worth a pause:
+// system and account files, keys, and site roots.
+func protectedFileTarget(p string) bool {
+	if scratchPath(p) {
+		return false
+	}
+	if protectedName(p) || systemDirNode(p) {
+		return true
+	}
+	for _, root := range []string{"/etc/", "/usr/", "/bin/", "/sbin/", "/lib/", "/boot/", "/var/lib/", "/root/"} {
+		if strings.HasPrefix(p, root) {
+			return true
+		}
+	}
+	return strings.Contains(p, "/.ssh/") || strings.HasPrefix(p, "~/.ssh/") || strings.Contains(p, "/.gnupg/")
 }
 
 func interpreterWipe(code string) (Result, bool) {

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("/tmp/work\x00-exec\x00sh\x00-c\x00rm \"$@\"\x00_\x00{}\x00+")

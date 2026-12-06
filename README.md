@@ -22,8 +22,8 @@ It is not a sandbox. A determined agent can still do damage. See [docs/THREATMOD
 
 Two layers:
 
-- **Layer 1** reads the command text. In enforce mode it hard-blocks a few commands that are never legitimate (`rm -rf /`, fork bombs, raw disk writes). It does not rewrite the command.
-- **Layer 2** is a PATH shim. Bash expands the command. The shim sees the real argv, and on an allow it `exec`s the real binary with that same argv. In silent mode the real binary runs first. The judgment is written afterward.
+- **Layer 1** reads the command text. In enforce mode it hard-blocks commands that are never legitimate (`rm -rf /`, the home directory node, a sweep of all top-level directories, fork bombs, raw disk writes) and catches text-level hazards (redirects onto protected files, unquoted variables in recursive `rm`/`find`, destructive `ssh`/`scp` remote scripts, opaque launchers or decoders, and extra-catalog destructive commands such as `apt remove`, `certbot delete`, `gh repo delete`, and `umount`). It does not rewrite the command.
+- **Layer 2** is a PATH shim. Bash expands the command. The shim sees the real argv, and on an allow it `exec`s the real binary with that same argv. In silent mode the shim double-forks a detached judge and immediately `exec`s the real binary; the verdict is appended to the silent log without waiting.
 
 Normal commands are handed to the real binary with the same arguments, input, output, exit codes, and signals.
 
@@ -39,11 +39,11 @@ CGO_ENABLED=0 go build -trimpath -o spotter-sh ./cmd/spotter-sh
 
 `install --system` (root) writes shims under `/usr/local/lib/spotter-sh/shims` and state at `/var/lib/spotter-sh`. The key is `root:spotter-sh` mode 0640. The agent user must not be in group `spotter-sh`. A user install owns its key, so one-time codes are disabled until you reinstall with `--system`.
 
-`spotter-sh uninstall` removes the shim directory. `spotter-sh doctor` is green only when `command -v rm` is a shim in that spawn. It prints `ok  mode  silent` or `ok  mode  enforce`.
+`spotter-sh install --refresh` atomically relinks installed catalog commands and prunes stale shims (exiting 0 when an existing `.state` stamp is already correct). `spotter-sh uninstall` removes the shim directory. `spotter-sh doctor` is green only when `command -v rm` is a shim in that spawn, every installed catalog command has a shim (`shim-set`), and key and config checks pass. It prints `ok  mode  silent` or `ok  mode  enforce`.
 
 ## Silent mode and enforce mode
 
-Silent mode is the default and the right way to start. The command runs immediately. A detached process judges it and appends one JSON Lines record to `~/.local/state/spotter-sh/silent.jsonl`. A failed or slow judge does not change the command. A catch is not paused. A hard block is not refused. Nobody is asked to approve the command. An assistant should not wait for a prompt or a code. A command cannot change the mode.
+Silent mode is the default and the right way to start. Every shimmed command is logged, including passes (except `pass` rows spawned by build tools such as `make`, `ninja`, `cargo`, or compilers; and logging is skipped when `HOME` is unset). The command starts immediately via `exec`. A detached process judges it and appends one JSON Lines record to `~/.local/state/spotter-sh/silent.jsonl` (rotated segments are kept for 365 days by default). A failed or slow judge does not change the command. A catch is not paused. A hard block is not refused. Nobody is asked to approve the command. An assistant should not wait for a prompt or a code. A command cannot change the mode.
 
 `enforce` is the pausing mode. A catch waits for proceed, cancel, or ask-your-human. A hard block is refused.
 
@@ -51,6 +51,7 @@ Silent mode is the default and the right way to start. The command runs immediat
 spotter-sh report
 spotter-sh report --since 168h
 spotter-sh check -- <argv>
+spotter-sh note-tool --kind aws-ssm --target host-1 --shell sh < script.sh
 ```
 
 Read `top` before you switch. Switch to `enforce` when those commands are accidents you want stopped and ordinary work is `verdict pass`.
@@ -109,7 +110,7 @@ Do not invent that code. It is bound to the exact command, works once, and expir
 
 `spotter-sh install` symlinks the wrapped commands (`rm`, `chmod`, `find`, `git`, database clients, and the rest of the catalog) at the shim directory. The agent shell's `PATH` must list that directory first. The shim judges the expanded argv and, on an allow, executes the real binary with the original argv.
 
-`spotter-sh doctor` checks the shim directory, the key, that `rm` resolves to a shim, the hook socket when `SPOTTER_SH_HOOK` is set, the config, and the mode.
+`spotter-sh doctor` checks the shim directory, the key, that `rm` resolves to a shim, that every installed catalog command has a shim (`shim-set`), the hook socket when `SPOTTER_SH_HOOK` is set, the config, and the mode.
 
 ## Wiring and agent instructions
 
@@ -117,7 +118,7 @@ A short harness example is in [examples/harness-wiring](examples/harness-wiring/
 
 ## Limitations
 
-- **Commands run on a remote server through SSH are not currently checked.** Shell Spotter only sees commands on the machine where it's installed, so anything run on another server over `ssh` (a quoted remote command, an interactive session, or a script piped to a remote shell) goes unchecked. A solution for this is coming later.
+- **Interactive remote SSH sessions are not checked.** Layer 1 text scanning inspects explicit `ssh` remote scripts/heredocs and sensitive `scp` destinations when enabled on the host, and hosts can log external remote-exec commands via `spotter-sh note-tool` or `hook.NoteTool`. However, the PATH shim only sees commands on the machine where it is installed, so interactive remote sessions or commands executed inside remote shells remain unchecked.
 
 Further limits (absolute `/bin/rm`, `sudo bash -c`, unscanned SQL pipes) are in [docs/THREATMODEL.md](docs/THREATMODEL.md).
 

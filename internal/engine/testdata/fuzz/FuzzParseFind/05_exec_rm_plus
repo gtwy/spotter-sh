@@ -1,0 +1,2 @@
+go test fuzz v1
+string("/tmp/work\x00-exec\x00rm\x00-f\x00{}\x00+")

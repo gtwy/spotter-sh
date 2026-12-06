@@ -60,7 +60,15 @@ type Options struct {
 	Path     string
 	MaxBytes int64
 	MaxAge   time.Duration
+	// KeepAge is how long a rotated segment is kept. Zero is DefaultKeep.
+	// It is separate from MaxAge (when the active file rotates), so a
+	// review months later still has the history.
+	KeepAge time.Duration
 }
+
+// DefaultKeep keeps rotated segments for a year. Each segment is at most
+// MaxBytes, so the disk use is bounded by how often the log fills.
+const DefaultKeep = 365 * 24 * time.Hour
 
 // Prepare fills schema, clocks, and version when the caller left them empty.
 func Prepare(rec Record) Record {
@@ -202,7 +210,14 @@ func dropOld(opt Options) {
 		if err != nil {
 			continue
 		}
-		if time.Since(info.ModTime()) > opt.MaxAge {
+		keep := opt.KeepAge
+		if keep <= 0 {
+			keep = DefaultKeep
+		}
+		if keep < opt.MaxAge {
+			keep = opt.MaxAge
+		}
+		if time.Since(info.ModTime()) > keep {
 			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
