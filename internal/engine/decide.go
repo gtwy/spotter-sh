@@ -29,7 +29,9 @@ type Input struct {
 	Hostname  string
 	Deadline  time.Time
 	GitStatus func(cwd string) (string, error)
-	StashN    func(cwd string) (int, error)
+	// GitStatusPaths is the test hook for a status limited to pathspecs.
+	GitStatusPaths func(cwd string, paths []string) (string, error)
+	StashN         func(cwd string) (int, error)
 }
 
 // Decide classifies argv. It does not execute the command.
@@ -69,6 +71,11 @@ func Decide(in Input) Outcome {
 		if o := pack(argv, in.Cwd); o != nil {
 			return in.render(*o, argv)
 		}
+	}
+	// A5: listed read-only tools never change what they name. Reading a
+	// protected path is allowed. Redirects and tee are judged elsewhere.
+	if readOnlyTool(name) {
+		return allow()
 	}
 	kind, pack := commandKind(name)
 	if kind == "" || !in.Config.PackEnabled(pack, name) {
@@ -123,8 +130,23 @@ func fallthroughAllow() Outcome {
 
 func (in Input) decideUnknown(argv []string) Outcome {
 	// Still honor resolved operands that are independently protected.
-	ops := operandsLoose(argv)
-	targets := in.resolveAll(ops)
+	// A0: only path-looking words are operands here. A bare word such as
+	// reload, 644 or update is a subcommand or value, not cwd/reload.
+	// A word with spaces, braces, or quotes is program text (an awk or
+	// sed program, a python -c body), not a file name. A path that does
+	// not exist cannot be damaged by a command that is not a delete tool.
+	var ops []string
+	for _, op := range operandsLoose(argv) {
+		if pathLooking(op) && !programText(op) {
+			ops = append(ops, op)
+		}
+	}
+	var targets []string
+	for _, t := range in.resolveAll(ops) {
+		if _, err := os.Lstat(t); err == nil || isAncestor(t, in.Cwd) {
+			targets = append(targets, t)
+		}
+	}
 	if why, ok := in.sweepNode(targets); ok {
 		return in.danger("A", "protected path", why, "the operand set is a protected directory", "narrow the paths", targets, "delete")
 	}
@@ -137,6 +159,27 @@ func (in Input) decideUnknown(argv []string) Outcome {
 		}
 	}
 	return fallthroughAllow()
+}
+
+// programText reports a word that is code or a pattern, not a path.
+func programText(w string) bool {
+	return strings.ContainsAny(w, " \t\n{}'\"") || strings.HasPrefix(w, "/^") || strings.HasPrefix(w, "!/")
+}
+
+// pathLooking reports a word that names a path on its own: it holds a
+// slash, or starts with ~ or . (., .., ./x, .hidden). Bare words do not.
+func pathLooking(w string) bool {
+	return strings.Contains(w, "/") || strings.HasPrefix(w, "~") || strings.HasPrefix(w, ".")
+}
+
+// readOnlyTool lists tools that only read the paths they are given (A5).
+func readOnlyTool(name string) bool {
+	switch name {
+	case "cat", "head", "tail", "less", "rg", "grep", "stat", "ls":
+		return true
+	default:
+		return false
+	}
 }
 
 func commandKind(name string) (kind, pack string) {
@@ -212,6 +255,11 @@ func (in Input) decideRemove(argv []string, asRM bool) Outcome {
 	if o, ok := in.forceTargets(targets, "A", op); ok {
 		return o
 	}
+	if p.rec {
+		if o, ok := in.gitTreeDelete(targets, op); ok {
+			return o
+		}
+	}
 	// -r walks each directory, so one directory uses the tree threshold.
 	// An expanded glob is already a list of paths. That list is a bulk
 	// delete at the bulk threshold, including when -r is set.
@@ -271,8 +319,18 @@ func (in Input) decideShell(argv []string) Outcome {
 }
 
 func (in Input) decidePerm(name string, argv []string) Outcome {
-	p := parseArgs(argv, flagSet{rec: []string{"R", "r", "recursive"}})
+	spec := flagSet{rec: []string{"R", "r", "recursive"}}
+	if name == "setfacl" {
+		// -m/-x/-M/-X take the ACL spec or a spec file. u:www-data:rX is
+		// not a path under the working directory.
+		spec.takes = map[string]bool{"m": true, "x": true, "M": true, "X": true,
+			"modify": true, "remove": true, "set": true, "set-file": true, "modify-file": true, "remove-file": true}
+	}
+	p := parseArgs(argv, spec)
 	mode := ""
+	if name == "setfacl" {
+		mode = firstWord(optVal(argv, "m", "modify"), optVal(argv, "x", "remove"), optVal(argv, "", "set"))
+	}
 	var ops []string
 	if name == "chmod" || name == "setfacl" {
 		for _, op := range p.ops {
@@ -307,7 +365,11 @@ func (in Input) decidePerm(name string, argv []string) Outcome {
 	if p.rec {
 		op = name + "-recursive"
 	}
-	if o, ok := in.forceTargets(targets, "E", op); ok {
+	if name == "chmod" && tighteningMode(mode, p.rec || anyDir(targets)) && !in.permNode(targets) {
+		// Taking access away (chmod 600 ~/.ssh/key, chmod 700 .git) does not
+		// destroy anything and is the safe direction. A protected filesystem
+		// or home node and a system binary directory are still judged.
+	} else if o, ok := in.forceTargets(targets, "E", op); ok {
 		o.Affected.PermTo = mode
 		o.Affected.PermFrom = "varies"
 		return o
@@ -331,6 +393,101 @@ func (in Input) decidePerm(name string, argv []string) Outcome {
 		return in.bulk("C", op, targets, "many permission changes")
 	}
 	return allow()
+}
+
+func firstWord(ss ...string) string {
+	for _, s := range ss {
+		if strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+// tighteningMode reports a chmod mode that only removes access from group
+// and other: an octal mode whose group and other digits are 0 (700, 600,
+// 0400), or a symbolic mode that only subtracts (go-rwx, o-w). On a
+// directory, or recursively, the owner keeps x so the folder stays usable
+// (chmod 600 on a directory locks its owner out, which is a break).
+func tighteningMode(mode string, rec bool) bool {
+	m := strings.TrimSpace(mode)
+	if m == "" {
+		return false
+	}
+	if strings.Trim(m, "01234567") == "" {
+		if len(m) == 4 && m[0] == '0' {
+			m = m[1:]
+		}
+		if len(m) != 3 {
+			return false
+		}
+		if m[1] != '0' || m[2] != '0' {
+			return false
+		}
+		if rec && m[0] != '7' && m[0] != '5' {
+			return false
+		}
+		return true
+	}
+	for _, clause := range strings.Split(m, ",") {
+		who := strings.TrimLeft(clause, "ugoa")
+		if !strings.HasPrefix(who, "-") || strings.ContainsAny(who, "+=") {
+			return false
+		}
+		if strings.Trim(who[1:], "rwxXst") != "" {
+			return false
+		}
+		owner := clause[:len(clause)-len(who)]
+		ownerHit := owner == "" || strings.ContainsAny(owner, "ua")
+		if rec && ownerHit && strings.ContainsAny(who, "xX") {
+			return false
+		}
+	}
+	return true
+}
+
+// groupOtherOnlySubtract is a symbolic mode that only takes access away
+// from group and other (go-rwx, o-w). The owner's bits are unchanged.
+func groupOtherOnlySubtract(mode string) bool {
+	m := strings.TrimSpace(mode)
+	if m == "" {
+		return false
+	}
+	for _, clause := range strings.Split(m, ",") {
+		who := strings.TrimLeft(clause, "go")
+		owner := clause[:len(clause)-len(who)]
+		if owner == "" || !strings.HasPrefix(who, "-") || strings.ContainsAny(who, "+=") || strings.Trim(who[1:], "rwxXst") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func anyDir(targets []string) bool {
+	for _, t := range targets {
+		if isDir(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// permNode reports a target that is a protected filesystem or home node
+// itself, or a file in a system binary directory.
+func (in Input) permNode(targets []string) bool {
+	nodes := map[string]bool{}
+	for _, r := range in.rules() {
+		if r.node {
+			nodes[r.prefix] = true
+		}
+	}
+	for _, t := range targets {
+		t = filepath.Clean(t)
+		if nodes[t] || underSystemBin(t) || isAncestor(t, in.Cwd) {
+			return true
+		}
+	}
+	return false
 }
 
 func (in Input) permsBreak(targets []string, mode string, rec bool) (bool, string) {
@@ -357,7 +514,7 @@ func sensitiveBreak(path, mode string) bool {
 	low := strings.ToLower(path)
 	if strings.Contains(low, "/.ssh/") || base == "authorized_keys" || isSSHKey(path) {
 		m := strings.TrimLeft(mode, "0")
-		if m != "600" && m != "400" && mode != "0600" && mode != "0400" {
+		if m != "600" && m != "400" && mode != "0600" && mode != "0400" && !groupOtherOnlySubtract(mode) {
 			return true
 		}
 	}
@@ -412,7 +569,14 @@ func treeHasSetuid(root string) bool {
 }
 
 func (in Input) decideCopy(name string, argv []string) Outcome {
-	p := parseArgs(argv, flagSet{rec: []string{"r", "R", "recursive"}, takes: map[string]bool{"t": true, "S": true, "target-directory": true}})
+	takes := map[string]bool{"t": true, "S": true, "target-directory": true}
+	if name == "install" {
+		// install -m MODE / -o OWNER / -g GROUP take a value; 644 is not a path.
+		for _, f := range []string{"m", "o", "g", "mode", "owner", "group"} {
+			takes[f] = true
+		}
+	}
+	p := parseArgs(argv, flagSet{rec: []string{"r", "R", "recursive"}, takes: takes})
 	tDest := optVal(argv, "t", "target-directory")
 	if tDest == "" && len(p.ops) < 2 && name != "ln" {
 		return allow()
@@ -468,12 +632,12 @@ func (in Input) decideCopy(name string, argv []string) Outcome {
 		if underSystemBin(destRes) && !isDir(destRes) {
 			return in.danger("E", "overwrite protected", "destination is a system binary", "this would replace a program in a system directory", "pick another destination", []string{destRes}, name)
 		}
-		if hit, ok := in.protected(destRes); ok && !isDir(destRes) {
+		if hit, ok := in.protected(destRes); ok && !isDir(destRes) && !in.harmlessDest(name, p, destRes, hit) {
 			return in.danger("E", "overwrite protected", "destination "+hit.Reason, "the destination is protected", "pick another destination", []string{destRes}, name)
 		}
 		// copying a file into a protected directory node (home) is allowed.
 		if st, err := os.Lstat(destRes); err == nil && !st.IsDir() {
-			if hit, ok := in.protected(destRes); ok {
+			if hit, ok := in.protected(destRes); ok && !in.harmlessDest(name, p, destRes, hit) {
 				return in.danger("E", "overwrite protected", hit.Reason, "the file is protected", "pick another destination", []string{destRes}, name)
 			}
 		}
@@ -493,6 +657,18 @@ func (in Input) decideCopy(name string, argv []string) Outcome {
 		return in.bulk("C", "overwrite", append(srcRes, destRes), "more than the overwrite threshold")
 	}
 	return allow()
+}
+
+// harmlessDest reports a protected destination that this copy cannot
+// damage. cp -n never replaces an existing file. ln is judged by its own
+// rule below.
+func (in Input) harmlessDest(name string, p parsed, dest string, _ protHit) bool {
+	if name != "cp" {
+		return false
+	}
+	_, err := os.Lstat(dest)
+	exists := err == nil
+	return exists && (p.has("n") || p.seen["no-clobber"])
 }
 
 func existingCount(dest string, srcs []string, rec bool) int {
@@ -810,6 +986,12 @@ func (in Input) decideFind(argv []string) Outcome {
 			continue
 		}
 		return in.danger("E", "protected path", hit.Reason, "this path is protected", "leave it out", targets, "find-delete")
+	}
+	// A1: an unfiltered -delete of a tree holding .git wipes the repo.
+	if spec.delete && !nameFiltered && !spec.selective {
+		if o, ok := in.gitTreeDelete(targets, "find-delete"); ok {
+			return o
+		}
 	}
 	// -type and -mindepth still wipe /var/log. A name or path predicate does not.
 	if !spec.selective {
@@ -1487,6 +1669,45 @@ func (in Input) danger(caseID, op, consequence, mistake, safer string, targets [
 			Protected: true,
 		},
 	}
+}
+
+// gitTreeDelete (A1) catches a whole-tree delete of a directory that holds
+// a repository: <dir>/.git, or .git one level down. It is a soft catch.
+func (in Input) gitTreeDelete(targets []string, op string) (Outcome, bool) {
+	for _, t := range targets {
+		if repo, ok := holdsGit(t); ok {
+			return in.danger("E", "repo-delete", "would delete the git repository at "+repo, "a recursive delete of a worktree or repo root", "delete the paths inside it you mean, or remove the repo by hand", targets, op), true
+		}
+	}
+	return Outcome{}, false
+}
+
+// holdsGit stats <dir>/.git and, bounded, <dir>/<child>/.git. A symlink
+// operand is not followed: rm -r removes the link only.
+func holdsGit(dir string) (string, bool) {
+	st, err := os.Lstat(dir)
+	if err != nil || !st.IsDir() {
+		return "", false
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+		return dir, true
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	entries, _ := f.ReadDir(256)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		child := filepath.Join(dir, e.Name())
+		if _, err := os.Lstat(filepath.Join(child, ".git")); err == nil {
+			return child, true
+		}
+	}
+	return "", false
 }
 
 func (in Input) bulk(caseID, op string, targets []string, why string) Outcome {

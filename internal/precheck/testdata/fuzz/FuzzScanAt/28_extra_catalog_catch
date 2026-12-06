@@ -1,0 +1,2 @@
+go test fuzz v1
+string("sudo -n certbot delete --cert-name app.example.com --non-interactive")

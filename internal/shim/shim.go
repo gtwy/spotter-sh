@@ -51,14 +51,15 @@ func run(argv []string) int {
 		return 127
 	}
 	cwd, _ := os.Getwd()
+	// Silent mode does not need HOME. A cleared environment still runs the
+	// command; the log is skipped when HOME is unset.
+	if rollout.ShimSilent(cwd) {
+		return runSilent(argv, cwd, strings.TrimSpace(os.Getenv("HOME")))
+	}
 	home := engine.HomeDir()
 	if home == "" {
 		fmt.Fprintln(os.Stderr, "Shell Spotter failed; command not run; see log; a human can run it by hand or fix the spotter")
 		return 122
-	}
-	// Silent mode execs first. Judgment and the log happen in another process.
-	if rollout.ShimSilent(cwd) {
-		return runSilent(argv, cwd, home)
 	}
 	cfg, err := config.Load(config.DefaultLocations(cwd))
 	if err != nil {
@@ -80,7 +81,7 @@ func run(argv []string) int {
 	}
 	real, err := resolveReal(name, argv[0])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Shell Spotter: %s: command not found\n", name)
+		fmt.Fprintln(os.Stderr, notFoundLine(name, err))
 		return 127
 	}
 	in := engine.Input{
@@ -399,19 +400,25 @@ func failOrOpen(cfg *config.Config, argv []string, why string) int {
 	return 122
 }
 
+// errOnlyShims is returned when every PATH entry for the name is a Shell
+// Spotter shim. The real command is missing, or PATH holds only shims.
+var errOnlyShims = errors.New("only Shell Spotter shims on PATH")
+
+// resolveReal finds the wrapped program on PATH. It never returns this
+// binary or another Shell Spotter shim: exec of a shim from a shim starts
+// the same lookup again and can go round without end. A shim is this
+// file under any name, a link whose target is a spotter-sh binary, or
+// anything inside a shim directory.
 func resolveReal(name, argv0 string) (string, error) {
-	self, _ := os.Executable()
-	self = filepath.Clean(self)
+	self := selfPath()
 	shimDir := envx.Get("SHIM_DIR")
 	if shimDir == "" && strings.Contains(argv0, "/") {
 		shimDir = filepath.Dir(argv0)
 	}
 	path := os.Getenv("PATH")
+	sawShim := false
 	for _, dir := range filepath.SplitList(path) {
 		if dir == "" {
-			continue
-		}
-		if shimDir != "" && sameDir(dir, shimDir) {
 			continue
 		}
 		cand := filepath.Join(dir, name)
@@ -422,12 +429,65 @@ func resolveReal(name, argv0 string) (string, error) {
 		if st.Mode()&0o111 == 0 {
 			continue
 		}
-		if sameFile(cand, self) {
+		if (shimDir != "" && sameDir(dir, shimDir)) || isShim(cand, self) {
+			sawShim = true
 			continue
 		}
 		return cand, nil
 	}
+	if sawShim {
+		return "", errOnlyShims
+	}
 	return "", os.ErrNotExist
+}
+
+// selfPath is this binary with links resolved, or "" when it is unknown.
+func selfPath() string {
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(self); err == nil {
+		self = resolved
+	}
+	return filepath.Clean(self)
+}
+
+// isShim reports whether cand is a Shell Spotter shim and not a wrapped
+// program. self may be empty.
+func isShim(cand, self string) bool {
+	if sameFile(cand, self) {
+		return true
+	}
+	if shimDirPath(filepath.Dir(cand)) {
+		return true
+	}
+	target, err := filepath.EvalSymlinks(cand)
+	if err != nil {
+		return false
+	}
+	if shimDirPath(filepath.Dir(target)) {
+		return true
+	}
+	switch filepath.Base(target) {
+	case "spotter-sh", "spotter-sh.exe":
+		return true
+	}
+	return false
+}
+
+// shimDirPath is an install's shim directory: <prefix>/lib/spotter-sh/shims.
+func shimDirPath(dir string) bool {
+	dir = filepath.Clean(dir)
+	return filepath.Base(dir) == "shims" && filepath.Base(filepath.Dir(dir)) == "spotter-sh"
+}
+
+// notFoundLine is the stderr line for a name with no wrapped program.
+func notFoundLine(name string, err error) string {
+	if errors.Is(err, errOnlyShims) {
+		return "Shell Spotter: " + name + ": PATH holds only Shell Spotter shims for this name, not the real command; command not run"
+	}
+	return "Shell Spotter: " + name + ": command not found"
 }
 
 func sameDir(a, b string) bool {

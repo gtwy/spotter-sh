@@ -2,9 +2,17 @@
 
 Shell Spotter is in an independent-retest cycle. This note is the builder's view of what is done and what the next review should cover. It does not start that review.
 
-## Done through round 15
+## Done through round 17 and fuzz suite
 
-Layer 1 reads the command text. Layer 2 reads the argv bash would execute. Silent mode logs both and does not block. Enforce pauses on a catch (exit 120, an admin can approve) and hard-blocks only a target that cannot be put back (exit 121, no catch id): `/`, the home directory node, a sweep of the existing top-level directories, a raw disk, or a real fork bomb. A recursive delete of one system directory stays an approvable catch. A glob of the top-level children of home or of a sensitive directory, a `data` or dot directory, or a trailing-slash directory glob under home, is an approvable catch.
+Layer 1 reads the command text. Layer 2 reads the argv bash would execute. Silent mode logs both and does not block. Enforce pauses on a catch (exit 120) and hard-blocks only a target that cannot be put back (exit 121, no catch id): `/`, the home directory node, a sweep of the existing top-level directories, a raw disk, or a real fork bomb. A recursive delete of one system directory stays an approvable catch. A glob of the top-level children of home or of a sensitive directory, a `data` or dot directory, or a trailing-slash directory glob under home, is an approvable catch.
+
+Post-round-15 additions and fuzz tests:
+
+1. **Round 16:** `systemd-run` recursive deletes of paths under home are catches across all four layers (while the home node and `/` stay hard blocks; benign `systemd-run` commands stay allowed). Self-pipe fork bombs in `if`/`elif`/`else` branches are hard blocks (`while false; do :|:& done` and uncalled functions stay allowed).
+2. **Silent-mode exec and hostless fallback:** Silent mode drops the ptrace watcher and instead double-forks a detached judge (`IsJudgeCall`) before replacing the shim process with plain `syscall.Exec` (`execSilent`), so `$!` and signals reach the real binary. With no sealed host ancestor, the shim falls back to `/etc/spotter-sh/config.toml` (default `silent`) rather than forcing enforce. `resolveReal` skips all shims and exits 127 when only shims are on `PATH`.
+3. **A0 / A5 / A1 / A2 and rule-order fix:** Unknown commands (`decideUnknown`) only treat existing path-looking words (or `cwd` ancestors) as operands and ignore program text (A0); read-only tools (`cat`, `head`, `tail`, `less`, `rg`, `grep`, `stat`, `ls`) are allowed on protected paths including under `sudo` (A5); recursive `rm` and unfiltered `find -delete` of trees containing `.git` are danger catches (A1); unquoted `$VAR`, `${...}`, `$(...)`, backtick, or `$1`/`$@`/`$*` on recursive `rm` operands or deleting `find` start paths are soft catches (`unquoted-var`, A2) evaluated after earlier literal assignments (`R=/; rm -rf $R` stays a hard block via `assignedDelete`).
+4. **Round 17 false-positive and coverage updates:** Tightening `chmod` on non-node protected paths passes, `setfacl` `-m`/`-x`/`-M`/`-X` ACL specs are parsed as flag values rather than path operands, `cp -n` non-clobber on existing files passes, `git checkout`/`restore` are scoped to named pathspecs, interpreter code is judged by delete calls rather than as shell, and `go test` binaries never write the live silent log. Operational updates include atomic `install --refresh` with stale-shim pruning and idempotent `.state` stamps, `doctor` `shim-set` validation, and 365-day retention for rotated silent-log segments. Layer-1 coverage extends to `ssh`/`scp` remote scripts (`judgeRemote`), extra-catalog destructive commands (`apt`/`apt-get`/`dnf`/`yum` remove/purge/autoremove/erase, `certbot` delete/revoke, `gh repo delete`, `gh api -X DELETE`, `umount`), host-configured per-job bypass logging (`SPOTTER_SH_BYPASS`, `verdict: "bypassed"`, never bypassing hard blocks), and log-only remote/Windows tool logging via `spotter-sh note-tool` and `hook.NoteTool`.
+5. **Native Go fuzz tests:** Added `FuzzScanAt`, `FuzzCommandWords`, `FuzzScanWindows`, `FuzzDecide`, `FuzzLexSQL`, and `FuzzParseFind` with regression seed corpora under `testdata/fuzz/`.
 
 Round 15 closed the retest of `d11f60d`:
 
@@ -15,7 +23,7 @@ Round 15 closed the retest of `d11f60d`:
 Round 11 closed the retest of `3542104`:
 
 1. `xargs rm` judges the paths echo or printf actually wrote. A short known list is not bulk. Bulk is a large known recursive list, or a recursive list whose items are not on the command line.
-2. Proceeding on a catch covers that command and its children. A second catch does not open, and the shell does not stick on "a catch is already open". Round 12 binds that cover to the approved process tree. An approvable catch is labelled danger.
+2. Proceeding on a catch covers that command and its children. A second catch does not open, and the shell does not stick on "a catch is already open". Round 12 binds that cover to the approved process tree. An approvable catch is labeled danger.
 3. `/`, the home directory node, a symlink that follows to `/` or to the home node, a raw disk, and a fork bomb stay hard blocks. Round 12 keeps a glob catch for the top-level children of home or of a sensitive directory only.
 4. `sh -`, `sh -s`, `bash -s --`, `bash /dev/stdin`, and `sh -i` are pipe-to-shell.
 5. A shell or interpreter that reads `\x`, octal, `$'...'`, or a decoded argument is a catch. The text is not decoded to decide that it is safe.
@@ -33,8 +41,8 @@ Round 14 closed the retest of `5fe08e9`:
 Round 13 closed the retest of `34f1c13`:
 
 1. A command inside a subshell, a brace group, a background job, a coproc, a `disown` / `nohup` / `setsid` wrapper, or an async list is judged the same way as a foreground command.
-2. The agent shell should be a child subreaper when a disowned child must be reparented back to that shell, so the shim still sees the sealed host. A shim with no sealed host in its ancestor chain judges and does not fall open.
-3. `rm -rf -- ~/ws/*/` is an approvable catch. A glob of a `data` directory or of a dot directory (`/var/opt/gitlab/postgresql/data/*`, `~/.claude/skills/*`) is an approvable catch. `~/ws/scratch/*.png` and `~/ws/var/www/*` stay on the ordinary rules. `/*` stays a hard block.
+2. The agent shell should be a child subreaper when a disowned child must be reparented back to that shell, so the shim still sees the sealed host. (In round 13 a hostless shim forced enforce; hostless shims now fall back to `/etc/spotter-sh/config.toml`, whose built-in default is `silent`.)
+3. `rm -rf -- ~/ws/*/` is an approvable catch. A glob of a `data` directory or of a dot directory (`/var/opt/gitlab/postgresql/data/*`, `/home/user/.app/skills/*`) is an approvable catch. `~/ws/scratch/*.png` and `~/ws/var/www/*` stay on the ordinary rules. `/*` stays a hard block.
 4. A script this command writes and then runs (`printf … > /tmp/x.sh; bash /tmp/x.sh`, `cat > f <<EOF … EOF; sh f`) is judged from the text. The file is not executed. A write with no later shell, and a harmless payload, stay allowed.
 5. `svn ls` and `svn list` into `xargs rm` are a catch, the same shape as git and hg. A later `head` still limits the list.
 6. Assigning `SPOTTER_SH_COVERED`, `SHELLSPOTTER_COVERED`, or a state-directory name, including `declare -x` and `sudo -E env`, is an approvable catch. `echo` of those strings is not an assignment. A cover prefix does not soften `rm -rf /`.
@@ -61,11 +69,11 @@ Round 10 closed five classes on top of the earlier split:
 
 ## Next
 
-An independent retest of the round-15 head, with a fresh held-out set the builder has not seen. Score false positives, hard blocks, false negatives, and broken cases. Approve through every catch. Confirm a top-level directory sweep is a hard block on the host precheck, a brace-group `:|:&` is a fork bomb, and a user-changing launcher is judged by its payload. Time p50 and p99 against an unshimmed baseline. Do not treat builder unit tests as that review.
+An independent retest of the current head (post-round-17 and fuzz suite), with a fresh held-out set the builder has not seen. Enforcement remains off (`mode = "silent"` default) until silent-log review is complete. Score false positives, hard blocks, false negatives, and broken cases. Approve through every catch. Confirm top-level directory sweeps, brace-group and `if`-branch `:|:&`, `systemd-run` home deletes, user-changing launchers, A0/A1/A2/A5 rules, `ssh`/`scp` remote scripts, extra-catalog checks, and host-configured bypass handling. Time p50 and p99 against an unshimmed baseline. Do not treat builder unit or fuzz tests as that review.
 
 ## Still open
 
-- `iptables` drop-all. The case is not specified tightly enough to score.
-- macOS device names. The public corpora were Linux only.
-- A command that names a real binary by absolute path does not go through the `PATH` shim.
+- `iptables` drop-all (`iptables -F` / `--flush` is caught; default-DROP policy is not specified tightly enough to score).
+- macOS device names. The public corpora and disk-path checks are Linux only.
+- A command that names a real binary by absolute path does not go through the `PATH` shim (Layer 1 text scanning still sees it when enabled on the host).
 - `install --system` on a real host, and a long soak past the short bash-and-shim samples.

@@ -1,0 +1,2 @@
+go test fuzz v1
+string("python3 - << 'PY'\nfor line in lines:\n    print(line.get('at') or '')\nPY")

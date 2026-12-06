@@ -30,41 +30,87 @@ import (
 // job is the snapshot the detached judge reads. It does not carry the
 // environment. The judge process inherited that, and the log must not.
 type job struct {
-	Argv      []string  `json:"argv"`
-	Cwd       string    `json:"cwd"`
-	Home      string    `json:"home"`
-	Raw       string    `json:"raw"`
-	SessionID string    `json:"session_id"`
-	TurnID    string    `json:"turn_id"`
-	Surface   string    `json:"surface"`
-	Sender    string    `json:"sender"`
-	Trust     string    `json:"trust"`
-	LogPath   string    `json:"log_path"`
-	MaxBytes  int64     `json:"max_bytes"`
-	MaxAgeSec int64     `json:"max_age_sec"`
-	Deadline  time.Time `json:"deadline"`
+	Argv         []string  `json:"argv"`
+	Cwd          string    `json:"cwd"`
+	Home         string    `json:"home"`
+	Raw          string    `json:"raw"`
+	SessionID    string    `json:"session_id"`
+	TurnID       string    `json:"turn_id"`
+	Surface      string    `json:"surface"`
+	Sender       string    `json:"sender"`
+	Trust        string    `json:"trust"`
+	LogPath      string    `json:"log_path"`
+	MaxBytes     int64     `json:"max_bytes"`
+	MaxAgeSec    int64     `json:"max_age_sec"`
+	Deadline     time.Time `json:"deadline"`
+	JudgeDelayMS int64     `json:"judge_delay_ms"`
+	// Bypass is a host-provided reason for a bypassed automated or scheduled
+	// turn, exported via SPOTTER_SH_BYPASS. It only relabels the log row.
+	Bypass string `json:"bypass,omitempty"`
+	// Build marks a command started by a build tool (make, ninja, cargo,
+	// a compiler). Its pass rows are not written.
+	Build bool `json:"build,omitempty"`
+}
+
+// judgeForkEnv marks the reparented judge. It is set only on that
+// grandchild. The intermediate process strips it, so a value on the
+// command cannot skip the fork.
+const judgeForkEnv = "SPOTTER_SH_JUDGE_FORK"
+
+// judgeArgv0 is argv[0] of the judge re-exec. The role comes from this
+// fixed name, never from the file name of the binary. A binary whose file
+// is not called spotter-sh (a versioned or renamed install, a copy, a test
+// build) used to read its own "__silent" call as a wrapped command named
+// after the file. In silent mode that shim run started another judge, which
+// was read the same way, and the chain of processes never ended.
+const judgeArgv0 = "spotter-sh"
+
+// IsJudgeCall reports the judge re-exec that judgeCmd starts. A shim link
+// named rm is not one: `rm __silent` is a file name.
+func IsJudgeCall(argv []string) bool {
+	return len(argv) == 2 && argv[1] == "__silent" && filepath.Base(argv[0]) == judgeArgv0
+}
+
+// judgeCmd is the judge re-exec of this binary, whatever its file is called.
+func judgeCmd(exe string) *exec.Cmd {
+	cmd := exec.Command(exe, "__silent")
+	cmd.Args[0] = judgeArgv0
+	return cmd
 }
 
 // runSilent starts the real command immediately. A detached copy of this
-// binary judges and appends the log. If that copy fails to start, the
-// command still runs.
+// binary judges and appends the log. That copy is not a child of the
+// command. If it fails to start, the command still runs.
 func runSilent(argv []string, cwd, home string) int {
 	name := invokedName(argv[0])
 	judgeArgv := append([]string(nil), argv...)
-	if got := filepath.Base(argv[0]); got != name && name != "" {
+	if got := filepath.Base(argv[0]); (got != name || strings.Contains(argv[0], "/")) && name != "" {
+		// The log names the command, not the shim path a build tool or
+		// script called it by.
 		judgeArgv[0] = name
 	}
 	real, err := resolveReal(name, argv[0])
-	j := snapshot(judgeArgv, cwd, home)
-	exitW := startJudge(j)
+	var exitW *os.File
+	if strings.TrimSpace(home) != "" {
+		exitW = startJudgeSafe(judgeArgv, cwd, home)
+	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Shell Spotter: %s: command not found\n", name)
+		fmt.Fprintln(os.Stderr, notFoundLine(name, err))
 		finishJudge(exitW, 127)
 		return 127
 	}
-	code := runChild(real, argv, childEnv(name, stripOK(os.Environ())))
-	finishJudge(exitW, code)
-	return code
+	return execSilent(real, argv, childEnv(name, stripOK(os.Environ())), exitW)
+}
+
+// startJudgeSafe starts the logger. Silent mode fails open: a panic while
+// taking the snapshot or starting the judge leaves the command to run.
+func startJudgeSafe(argv []string, cwd, home string) (w *os.File) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			w = nil
+		}
+	}()
+	return startJudge(snapshot(argv, cwd, home))
 }
 
 func snapshot(argv []string, cwd, home string) job {
@@ -93,24 +139,27 @@ func snapshot(argv []string, cwd, home string) job {
 		deadline = time.Now().Add(2 * time.Second)
 	}
 	return job{
-		Argv:      argv,
-		Cwd:       cwd,
-		Home:      home,
-		Raw:       rawCommand(argv),
-		SessionID: firstSet(envx.Get("SESSION"), rollout.Var("SPOTTER_SH_SESSION")),
-		TurnID:    firstSet(envx.Get("TURN"), rollout.Var("SPOTTER_SH_TURN")),
-		Surface:   firstSet(envx.Get("SURFACE"), rollout.Var("SPOTTER_SH_SURFACE")),
-		Sender:    firstSet(envx.Get("SENDER"), rollout.Var("SPOTTER_SH_SENDER")),
-		Trust:     trust,
-		LogPath:   path,
-		MaxBytes:  maxBytes,
-		MaxAgeSec: int64(age / time.Second),
-		Deadline:  deadline,
+		Argv:         argv,
+		Cwd:          cwd,
+		Home:         home,
+		Raw:          rawCommand(argv),
+		SessionID:    firstSet(envx.Get("SESSION"), rollout.Var("SPOTTER_SH_SESSION")),
+		TurnID:       firstSet(envx.Get("TURN"), rollout.Var("SPOTTER_SH_TURN")),
+		Surface:      firstSet(envx.Get("SURFACE"), rollout.Var("SPOTTER_SH_SURFACE")),
+		Sender:       firstSet(envx.Get("SENDER"), rollout.Var("SPOTTER_SH_SENDER")),
+		Trust:        trust,
+		LogPath:      path,
+		MaxBytes:     maxBytes,
+		MaxAgeSec:    int64(age / time.Second),
+		Deadline:     deadline,
+		JudgeDelayMS: rollout.JudgeDelay().Milliseconds(),
+		Bypass:       firstSet(envx.Get("BYPASS"), rollout.Var("SPOTTER_SH_BYPASS")),
+		Build:        buildAncestor(),
 	}
 }
 
 func rawCommand(argv []string) string {
-	if s := parentScript(); s != "" {
+	if s := parentScript(); s != "" && !buildAncestor() {
 		return s
 	}
 	if s := envx.Get("LINE"); s != "" {
@@ -145,15 +194,56 @@ func parentScript() string {
 	return ""
 }
 
+// buildTools start many short commands from their own recipes. Those
+// commands are not the agent's script.
+var buildTools = map[string]bool{
+	"make": true, "gmake": true, "ninja": true, "cmake": true, "meson": true,
+	"cargo": true, "rustc": true, "cc": true, "gcc": true, "g++": true, "c++": true,
+	"clang": true, "ld": true, "collect2": true, "libtool": true, "configure": true,
+	"autoreconf": true, "dpkg-buildpackage": true, "debuild": true, "bazel": true,
+}
+
+// buildAncestor reports a build tool among the nearest ancestors.
+func buildAncestor() bool {
+	pid := os.Getppid()
+	for depth := 0; depth < 4 && pid > 1; depth++ {
+		comm, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+		if err != nil {
+			return false
+		}
+		if buildTools[strings.TrimSpace(string(comm))] {
+			return true
+		}
+		stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+		if err != nil {
+			return false
+		}
+		// pid (comm) state ppid ...; comm may hold spaces, so split after ')'.
+		rest := string(stat)
+		if k := strings.LastIndexByte(rest, ')'); k >= 0 {
+			rest = rest[k+1:]
+		}
+		f := strings.Fields(rest)
+		if len(f) < 2 {
+			return false
+		}
+		next, err := strconv.Atoi(f[1])
+		if err != nil {
+			return false
+		}
+		pid = next
+	}
+	return false
+}
+
 // startJudge forks the logger and returns the exit-code pipe.
 // A nil pipe means the logger did not start. The command still runs.
+// The logger's parent exits before this returns, so the judge is
+// reparented and is not a child of the process that later execs.
 func startJudge(j job) *os.File {
-	exe, err := os.Executable()
+	exe, err := judgeExe()
 	if err != nil {
 		return nil
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
 	}
 	snapR, snapW, err := os.Pipe()
 	if err != nil {
@@ -165,11 +255,12 @@ func startJudge(j job) *os.File {
 		snapW.Close()
 		return nil
 	}
-	cmd := exec.Command(exe, "__silent")
+	cmd := judgeCmd(exe)
 	cmd.Stdin = snapR
 	cmd.ExtraFiles = []*os.File{exitR}
 	cmd.Stdout = nil
 	cmd.Stderr = nil
+	cmd.Env = withoutEnv(os.Environ(), judgeForkEnv)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		snapR.Close()
@@ -180,7 +271,11 @@ func startJudge(j job) *os.File {
 	}
 	snapR.Close()
 	exitR.Close()
-	go func() { _ = cmd.Wait() }()
+	if err := cmd.Wait(); err != nil {
+		snapW.Close()
+		exitW.Close()
+		return nil
+	}
 	if err := json.NewEncoder(snapW).Encode(j); err != nil {
 		snapW.Close()
 		exitW.Close()
@@ -188,6 +283,55 @@ func startJudge(j job) *os.File {
 	}
 	snapW.Close()
 	return exitW
+}
+
+// detachJudge is the intermediate __silent process. It forks the real
+// judge into a new session and exits so that judge is reparented.
+func detachJudge() int {
+	exe, err := judgeExe()
+	if err != nil {
+		return 1
+	}
+	dup, err := syscall.Dup(3)
+	if err != nil {
+		return 1
+	}
+	exitR := os.NewFile(uintptr(dup), "exit")
+	defer exitR.Close()
+	cmd := judgeCmd(exe)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	cmd.ExtraFiles = []*os.File{exitR}
+	cmd.Env = append(withoutEnv(os.Environ(), judgeForkEnv), judgeForkEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return 1
+	}
+	return 0
+}
+
+func judgeExe() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe, nil
+}
+
+func withoutEnv(env []string, key string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env))
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 func finishJudge(w *os.File, code int) {
@@ -204,10 +348,7 @@ func runChild(real string, argv, env []string) int {
 	}
 	runtime.LockOSThread()
 	_ = engine.DropThread()
-	proc, err := os.StartProcess(real, argv, &os.ProcAttr{
-		Env:   env,
-		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr},
-	})
+	proc, err := startInGroup(real, argv, env)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) {
 			fmt.Fprintf(os.Stderr, "Shell Spotter: %s: command not found\n", argv[0])
@@ -215,6 +356,8 @@ func runChild(real string, argv, env []string) int {
 		}
 		return 127
 	}
+	stop := forwardSignals(proc)
+	defer stop()
 	st, err := proc.Wait()
 	if err != nil {
 		return 1
@@ -237,6 +380,10 @@ func runChild(real string, argv, env []string) int {
 
 // SilentWorker is the detached judge. It never affects the command's exit.
 func SilentWorker() int {
+	if os.Getenv(judgeForkEnv) != "1" {
+		return detachJudge()
+	}
+	_ = os.Unsetenv(judgeForkEnv)
 	var j job
 	if err := json.NewDecoder(os.Stdin).Decode(&j); err != nil {
 		return 0
@@ -256,7 +403,11 @@ func SilentWorker() int {
 		}
 		exitCh <- n
 	}()
-	if d := rollout.JudgeDelay(); d > 0 {
+	if j.JudgeDelayMS > 0 {
+		d := time.Duration(j.JudgeDelayMS) * time.Millisecond
+		if d > 5*time.Second {
+			d = 5 * time.Second
+		}
 		time.Sleep(d)
 	}
 	start := time.Now()
@@ -267,6 +418,9 @@ func SilentWorker() int {
 		rec.Error = joinErr(rec.Error, "exit unknown")
 	} else {
 		rec.ExitCode = &code
+	}
+	if j.Build && rec.Verdict == "pass" {
+		return 0
 	}
 	opt := silentlog.Options{Path: j.LogPath, MaxBytes: j.MaxBytes, MaxAge: time.Duration(j.MaxAgeSec) * time.Second}
 	_ = silentlog.Write(rec, opt)
@@ -335,6 +489,10 @@ func judgeJob(j job) silentlog.Record {
 	rec.Protected = protected
 	if len(targets) > 0 {
 		rec.Targets = targets
+	}
+	if rec.Verdict == "catch" && strings.TrimSpace(j.Bypass) != "" && rec.Rule != "spotter-error" {
+		rec.Verdict = "bypassed"
+		rec.Reason = "bypass: " + j.Bypass + " | " + rec.Reason
 	}
 	if rec.Verdict != "pass" && rec.CatchID == "" {
 		rec.CatchID = wouldID()

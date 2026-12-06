@@ -21,8 +21,8 @@ func TestRotationPermsAndSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "silent.jsonl")
-	opt := Options{Path: path, MaxBytes: 180, MaxAge: time.Hour}
-	secret := "ghp_abcdefghijklmnopqrstuvwxyz012345"
+	opt := Options{Path: path, MaxBytes: 180, MaxAge: time.Hour, KeepAge: time.Hour}
+	secret := "ghp_" + "abcdefghijklmnopqrstuvwxyz012345" // joined so secret scanners do not flag a synthetic fixture
 	rec := Record{
 		Raw:     "mysql -p" + "hunter2" + " PGPASSWORD=abc " + secret,
 		Argv:    []string{"mysql", "-p", "hunter2", secret},
@@ -137,5 +137,30 @@ func TestPercentile(t *testing.T) {
 	}
 	if percentile([]int64{1, 2, 3, 4, 100}, 99) != 100 {
 		t.Fatal(percentile([]int64{1, 2, 3, 4, 100}, 99))
+	}
+}
+
+func TestRotatedSegmentsKeptPastMaxAge(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "silent.jsonl")
+	month := path + ".20261001T000000.000000000Z"
+	ancient := path + ".20250101T000000.000000000Z"
+	for _, p := range []string{month, ancient} {
+		if err := os.WriteFile(p, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	_ = os.Chtimes(month, old, old)
+	older := time.Now().Add(-400 * 24 * time.Hour)
+	_ = os.Chtimes(ancient, older, older)
+	if err := Write(Record{Raw: "ls"}, Options{Path: path, MaxBytes: 1 << 20, MaxAge: 14 * 24 * time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(month); err != nil {
+		t.Fatalf("30-day-old segment was dropped: %v", err)
+	}
+	if _, err := os.Stat(ancient); err == nil {
+		t.Fatalf("400-day-old segment was kept")
 	}
 }

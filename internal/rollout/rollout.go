@@ -5,7 +5,9 @@
 // Package rollout is the silent or enforce switch.
 // The mode is sealed on the host process. A shell command cannot change it:
 // the shim reads the outermost ancestor that was marked as the host, not its
-// own environment and not a project config file.
+// own environment and not a project config file. With no host above it,
+// the shim uses the mode in the root-owned config, and silent when that
+// config sets none.
 package rollout
 
 import (
@@ -118,15 +120,15 @@ func SilentNow(cwd string) bool {
 // or the older SHELLSPOTTER_MODE=silent rm, changes only the shim, and
 // that must not select the mode.
 // A sealed host ancestor selects silent or enforce. With no host in the
-// ancestor chain the shim judges and does not fall open. A disowned child
-// reparented to init is that case: allowing it would skip the check.
+// ancestor chain, the configured mode is used. The default is silent.
+// Only an explicit enforce in that config runs the full check.
 func ShimSilent(cwd string) bool {
-	if h := Scan(); h.Found {
-		mode, _ := envx.MapGet(h.Env, "MODE")
-		return Normalize(mode) != "enforce"
-	}
-	return false
+	return silent(cwd, false)
 }
+
+// loadLocations is the config search path. Tests point it at a temp tree
+// so they do not read the real HOME or /etc.
+var loadLocations = config.DefaultLocations
 
 func silent(cwd string, own bool) bool {
 	if h := Scan(); h.Found {
@@ -140,7 +142,7 @@ func silent(cwd string, own bool) bool {
 			return m != "enforce"
 		}
 	}
-	cfg, err := config.Load(config.DefaultLocations(cwd))
+	cfg, err := config.Load(loadLocations(cwd))
 	if err != nil {
 		return true
 	}

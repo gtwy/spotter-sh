@@ -1,0 +1,2 @@
+go test fuzz v1
+string("ssh host.example.com 'rm -rf /var/www/site'")

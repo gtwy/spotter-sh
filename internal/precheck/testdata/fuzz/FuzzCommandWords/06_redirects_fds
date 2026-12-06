@@ -1,0 +1,2 @@
+go test fuzz v1
+string("cmd 2>&1 > /tmp/out >> /tmp/log >| /tmp/clobber")
